@@ -1,0 +1,60 @@
+{
+  "_comment": "1:18 scale Honda Civic Type R active-aero HIL rig. Values are physical specs - see AGENTS.md before editing.",
+  "scale_ratio": 18,
+  "vehicle_length_m": 0.253,
+  "vehicle_width_m": 0.105,
+  "vehicle_height_m": 0.078,
+  "frontal_area_m2": 0.0068,
+  "tunnel_cross_section_m2": 0.0774,
+  "tunnel_blockage_ratio": 0.0878,
+  "air_density_kg_m3": 1.225,
+  "gravity_m_s2": 9.81,
+  "cd_wing_flat": 0.292,
+  "baseline_cd_30_low_mps": 10.0,
+  "baseline_cd_30_low": 0.35,
+  "baseline_cd_30_high_mps": 30.0,
+  "baseline_cd_30_high": 0.358,
+  "i2c": {
+    "bus": 1,
+    "address": "0x40",
+    "sda_board_pin": 3,
+    "scl_board_pin": 5
+  },
+  "servo": {
+    "channel": 0,
+    "pwm_frequency_hz": 50.0,
+    "pulse_min_us": 500.0,
+    "pulse_max_us": 2400.0,
+    "servo_min_deg": 0.0,
+    "servo_max_deg": 180.0,
+    "wing_min_deg": 0.0,
+    "wing_max_deg": 30.0,
+    "servo_at_wing_min_deg": 90.0,
+    "servo_at_wing_max_deg": 135.0,
+    "slew_rate_deg_per_s": 180.0
+  },
+  "hx711": {
+    "dt_bcm": 5,
+    "sck_bcm": 6,
+    "dt_board_pin": 29,
+    "sck_board_pin": 31,
+    "gain": 128,
+    "calibration_factor": 420.5,
+    "tare_offset": 0.0,
+    "median_filter_samples": 3,
+    "mock_noise_fraction": 0.015
+  },
+  "control": {
+    "loop_hz": 10.0,
+    "min_valid_speed_mps": 0.5,
+    "city_deploy_angle_deg": 30.0,
+    "city_deploy_accel_mps2": -0.4,
+    "city_deploy_speed_mps": 15.0,
+    "highway_min_angle_deg": 0.0,
+    "highway_max_angle_deg": 15.0,
+    "highway_ramp_start_mps": 15.0,
+    "highway_ramp_end_mps": 28.0,
+    "highway_hard_brake_accel_mps2": -1.5,
+    "highway_hard_brake_angle_deg": 30.0
+  }
+}

@@ -1,0 +1,10 @@
+# Jetson Nano / JetPack 4.6 (Ubuntu 18.04, Python 3.6) - last releases
+# supporting CPython 3.6. Install Jetson.GPIO with the system package manager
+# (see README) if pip cannot build it.
+numpy==1.19.5
+pandas==1.1.5
+scipy==1.5.4
+matplotlib==3.3.4
+rich==10.16.2
+smbus2==0.3.0
+Jetson.GPIO==2.1.1
