@@ -28,7 +28,8 @@ import sys
 import time
 from datetime import datetime
 
-from hardware_interface import (SCRIPT_DIR, HardwareInterface, clamp, load_config)
+from hardware_interface import (SCRIPT_DIR, AirspeedSource, HardwareInterface,
+                               clamp, load_config)
 from telemetry_sim import AeroReference, DriveCycleSimulator
 
 try:  # rich is optional - the controller falls back to plain text
@@ -46,6 +47,7 @@ CSV_COLUMNS = [
     "accel_mps2", "target_angle_deg", "actual_angle_deg", "raw_grams",
     "filtered_grams", "drag_force_n", "measured_cd", "baseline_cd_30",
     "drag_reduction_pct", "aero_power_w", "energy_saved_j", "loop_hz",
+    "airspeed_mps", "airspeed_source",
 ]
 
 
@@ -197,6 +199,8 @@ class Dashboard(object):
                 snap["cd"], snap["baseline_cd"], snap["reduction_pct"]),
             "POWER: %7.1f W   ENERGY SAVED: %8.1f J" % (
                 snap["power_w"], snap["energy_saved_j"]),
+            "TUNNEL: %6.2f m/s (%s)  - Cd/power use this airspeed" % (
+                snap["airspeed_mps"], snap["airspeed_label"]),
         ]
 
     def _render_rich(self, snap):
@@ -216,6 +220,8 @@ class Dashboard(object):
              snap["drive_state"]),
             ("Speed", "%.2f m/s" % snap["speed_mps"], "Speed",
              "%.1f mph" % snap["speed_mph"]),
+            ("Airspeed", "%.2f m/s" % snap["airspeed_mps"], "Airspeed src",
+             snap["airspeed_label"]),
             ("Target wing", "%.1f deg" % snap["target_angle"], "Actual wing",
              "%.1f deg" % snap["actual_angle"]),
             ("Force", "%.1f g" % snap["grams"], "Force",
@@ -237,7 +243,7 @@ class HILController(object):
 
     def __init__(self, mode, config, mock=False, duration_s=None,
                  config_path=None, data_dir=None, show_dashboard=True,
-                 stream=None):
+                 airspeed_spec="sim", stream=None):
         if mode not in MODES:
             raise ValueError("mode must be one of %s" % ", ".join(MODES))
         self.mode = mode
@@ -259,9 +265,13 @@ class HILController(object):
         self.law = ControlLaw(config)
 
         self.sim = DriveCycleSimulator(mode, config, dt=self.period_s)
+        self.airspeed = AirspeedSource(
+            airspeed_spec, simulated_provider=lambda: self.sim.speed_mps)
+        self._airspeed_mps = self.airspeed.speed(0.0)
+        # The mock load cell sees tunnel airspeed, not the vehicle speed.
         self.hardware = HardwareInterface(
             config, mock=self.mock,
-            speed_provider=lambda: self.sim.speed_mps,
+            speed_provider=lambda: self._airspeed_mps,
             config_path=config_path)
 
         self.data_dir = data_dir or os.path.join(SCRIPT_DIR, "data")
@@ -313,6 +323,8 @@ class HILController(object):
             "reduction_pct": reduction,
             "power_w": power,
             "energy_saved_j": self._energy_saved_j,
+            "airspeed_mps": self._airspeed_mps,
+            "airspeed_label": self.airspeed.label,
             "tick": self._tick,
         }
 
@@ -343,6 +355,8 @@ class HILController(object):
 
                 # 1) advance the vehicle dynamics by exactly one nominal tick
                 state = self.sim.step(self.period_s)
+                airspeed = self.airspeed.speed(state["elapsed_s"])
+                self._airspeed_mps = airspeed
 
                 # 2) closed-loop control law -> slew-limited servo command
                 target = self.law.command(self.mode, state["speed_mps"],
@@ -352,26 +366,29 @@ class HILController(object):
                 # 3) measure drag
                 reading = self.hardware.read_load_cell()
                 drag_force_n = reading["grams"] / 1000.0 * self.gravity
-                speed = state["speed_mps"]
+                speed = state["speed_mps"]        # simulated vehicle speed
 
-                if speed >= self.min_valid_speed:
+                # Aero math uses tunnel airspeed: measured when a source is
+                # configured, otherwise the simulated trace (kind="sim").
+                if airspeed >= self.min_valid_speed:
                     cd = (2.0 * drag_force_n /
-                          (self.rho * speed * speed * self.frontal_area))
+                          (self.rho * airspeed * airspeed * self.frontal_area))
                 else:
                     cd = 0.0
                 if cd < 0.0:
                     cd = 0.0
 
-                baseline_cd = self.aero.baseline_cd_30(speed)
-                baseline_force = self.aero.drag_force_from_cd(speed, baseline_cd)
-                if speed >= self.min_valid_speed and baseline_force > 1e-9:
+                baseline_cd = self.aero.baseline_cd_30(airspeed)
+                baseline_force = self.aero.drag_force_from_cd(airspeed,
+                                                              baseline_cd)
+                if airspeed >= self.min_valid_speed and baseline_force > 1e-9:
                     reduction = (baseline_force - drag_force_n) / baseline_force * 100.0
                 else:
                     reduction = 0.0
 
-                power_w = (0.5 * self.rho * speed ** 3 *
+                power_w = (0.5 * self.rho * airspeed ** 3 *
                            self.frontal_area * cd)
-                baseline_power = (0.5 * self.rho * speed ** 3 *
+                baseline_power = (0.5 * self.rho * airspeed ** 3 *
                                   self.frontal_area * baseline_cd)
                 energy_delta = (baseline_power - power_w) * dt_used
                 self._energy_saved_j += energy_delta
@@ -382,7 +399,7 @@ class HILController(object):
                 if runtime > 1e-6:
                     self._loop_hz = (self._tick + 1) / runtime
 
-                if speed >= self.min_valid_speed:
+                if airspeed >= self.min_valid_speed:
                     self._cd_sum += cd
                     self._cd_count += 1
                     self._reduction_sum += reduction
@@ -411,6 +428,8 @@ class HILController(object):
                     "aero_power_w": "%.4f" % power_w,
                     "energy_saved_j": "%.4f" % self._energy_saved_j,
                     "loop_hz": "%.3f" % self._loop_hz,
+                    "airspeed_mps": "%.4f" % airspeed,
+                    "airspeed_source": self.airspeed.label,
                 }
                 self.logger.write(row)
 
@@ -462,6 +481,10 @@ class HILController(object):
             self.hardware.close(park=True)
         except Exception:
             pass
+        try:
+            self.airspeed.close()
+        except Exception:
+            pass
         self.logger.close()
 
     # -- reporting --------------------------------------------------------
@@ -494,6 +517,7 @@ class HILController(object):
             " Duration             : %.1f s" % values["duration_s"],
             " Mean loop rate       : %.2f Hz" % values["loop_hz"],
             " Mean drag force      : %.3f N" % values["mean_force_n"],
+            " Airspeed source      : %s" % self.airspeed.describe(),
             " Mean Cd (v >= 0.5)   : %.3f" % values["mean_cd"],
             " Mean drag reduction  : %+.2f %% vs static 30 deg"
             % values["mean_reduction_pct"],
@@ -519,6 +543,9 @@ def build_parser():
                         help="Directory for CSV logs (default: data/).")
     parser.add_argument("--no-dashboard", action="store_true",
                         help="Disable the live dashboard (plain logging only).")
+    parser.add_argument("--airspeed", default="sim", metavar="SOURCE",
+                        help="Tunnel airspeed for Cd: sim (default), "
+                             "const:<m/s>, csv:<file>, serial:<port>[@baud].")
     return parser
 
 
@@ -533,6 +560,7 @@ def main(argv=None):
         config_path=config_path,
         data_dir=args.data_dir,
         show_dashboard=not args.no_dashboard,
+        airspeed_spec=args.airspeed,
     )
     controller.run()
     return 1 if controller.error else 0

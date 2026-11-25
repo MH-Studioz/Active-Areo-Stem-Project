@@ -132,12 +132,39 @@ Every tick is written to `data/run_<mode>_<YYYYMMDD_HHMMSS>.csv` with columns:
 ```
 timestamp_s,mode,drive_state,speed_mps,speed_mph,accel_mps2,target_angle_deg,
 actual_angle_deg,raw_grams,filtered_grams,drag_force_n,measured_cd,
-baseline_cd_30,drag_reduction_pct,aero_power_w,energy_saved_j,loop_hz
+baseline_cd_30,drag_reduction_pct,aero_power_w,energy_saved_j,loop_hz,
+airspeed_mps,airspeed_source
 ```
 
-`Ctrl+C` is handled gracefully: the wing returns to 0°, GPIO is released, the CSV
-is closed and a summary (mean Cd, mean drag reduction vs static 30°, total energy
-saved) is printed.
+`speed_mps` is the simulated vehicle speed that drives the control law;
+`airspeed_mps` is the speed used for Cd (`airspeed_source` is `sim` unless you
+pass `--airspeed`).
+
+`Ctrl+C` is handled gracefully: the wing slews back to 0°, GPIO is released, the
+CSV is closed and a summary (mean Cd, mean drag reduction vs static 30°, total
+energy saved) is printed. A hardware fault mid-run does the same and exits 1.
+
+### Measured tunnel airspeed (optional)
+
+By default Cd is computed from the *simulated* speed trace. For real tunnel
+work, feed it the actual airspeed — the control law still follows the drive
+cycle, but every aerodynamic number uses the measured value:
+
+```bash
+# steady fan setting (quickest sanity check)
+python3 hil_controller.py --mode static_30 --airspeed const:22.5
+
+# replay a timestamped log (timestamp_s + speed_mps or airspeed_mps)
+python3 hil_controller.py --mode hil_city --airspeed csv:airspeed.csv
+
+# live pitot on a microcontroller: one ASCII float per line, e.g. "22.47"
+python3 hil_controller.py --mode hil_city --airspeed serial:/dev/ttyUSB0@115200
+```
+
+The mock backend uses the same airspeed, so `--mock --airspeed const:25` gives a
+physically consistent force at 25 m/s while the car sits still. Serial mode needs
+`pyserial` (`pip install pyserial==3.5`) and reads non-blocking, holding the last
+sample if the link stalls.
 
 ## 4. Test the simulator alone
 
@@ -159,7 +186,8 @@ python3 hil_controller.py --mode hil_combined --mock --duration 60
 python3 analyze_results.py \
   --static data/run_static_0_20261117_120000.csv \
   --static data/run_static_30_20261117_120200.csv \
-  --hil    data/run_hil_combined_20261117_120400.csv
+  --hil    data/run_hil_combined_20261117_120400.csv \
+  --bin-width 4 --min-bin-samples 5
 ```
 
 The script prints mean/σ for Cd and drag force per condition, a two-sample
@@ -171,6 +199,33 @@ writes three 300 DPI plots to `plots/`:
 | `cd_vs_speed.png` | Cd vs speed with error bars (static 0°, static 30°, HIL) |
 | `hil_telemetry_timeline.png` | dual-axis speed and target/actual wing angle |
 | `energy_savings.png` | cumulative aerodynamic energy, static 30° vs HIL |
+
+### Repeat protocol (read before quoting a p-value)
+
+The t-test unit is **one mean per run per speed bin**, never a raw 10 Hz tick.
+Consecutive ticks are strongly autocorrelated, so counting them as independent
+samples inflates n and drives p-values to ~0 whatever the physics. The analyser
+builds the cells itself (`--bin-width`, `--min-bin-samples`) and compares only
+speed bins present in both conditions, but you must produce real repeats:
+
+1. Fix and record the tunnel setting (fan RPM/voltage, ambient temperature).
+2. Tare with the model in place and the fan **off**; note the tare time.
+3. Run **≥3 repeats per configuration** (`static_0`, `static_30`, `hil_*`) in
+   randomized order, same duration and drive cycle. Re-seat the model between
+   repeats so mounting error lands in the variance.
+4. Feed every run to the analyser (several files per flag, or repeat the flag):
+   ```bash
+   python3 analyze_results.py \
+     --static data/run_static_0_*.csv data/run_static_30_*.csv \
+     --hil    data/run_hil_*.csv
+   ```
+5. Report per-run means and SD next to the test. With fewer than 3 runs per
+   condition the tool prints a *preliminary* note — do not publish those
+   p-values.
+6. `p < 0.05` on shared 4 m/s bins means the wing changed Cd beyond run-to-run
+   scatter. If the two conditions cover different speeds, the shared-bin filter
+   quietly drops the unpaired range — widen `--bin-width` or add runs at the
+   missing speeds rather than comparing across speeds.
 
 ## 6. Physics reference
 
@@ -199,6 +254,9 @@ E_saved  = Σ (P_baseline30 − P_measured)·Δt                        [J]
 | `Ctrl+C` leaves the wing deployed | Should not happen — `close()` parks it. If power was cut, re-run `--mode static_0` briefly or power-cycle the servo rail. |
 | Loop rate below 9.5 Hz | Dashboard redraw or disk flush is too slow. Close other apps, use `--no-dashboard`, or move logs to faster storage. |
 | `rich` missing | Not required — the plain-text dashboard is used automatically. `pip install rich==10.16.2`. |
+| `--airspeed serial:` fails | Install `pyserial==3.5`; check the port (`/dev/ttyUSB0`, `COM3`) and that the MCU prints one float per line. Fall back to `const:<m/s>` or `csv:<file>`. |
+| Cd looks wrong with `--airspeed` | Confirm the source in the dashboard / `airspeed_source` column, and that its units are m/s. A source with no samples holds its last value (0 at start). |
+| t-test skipped or p-values unstable | Fewer than 3 runs per condition, or no shared speed bins. Add repeats, widen `--bin-width`, or match the drive cycles. |
 | `ttest_ind` p-value seems odd | Static and HIL runs must cover comparable speeds; use `--mode static_30` against `--mode hil_combined` (same combined trace). |
 | `analyze_results.py` finds no plots | CSVs must contain a `mode` column with `static_0`, `static_30` or `hil_*`; globs need quoting in bash. |
 

@@ -71,10 +71,18 @@ def load_runs(paths):
         "target_angle_deg", "actual_angle_deg", "filtered_grams",
         "drag_force_n", "measured_cd", "baseline_cd_30",
         "drag_reduction_pct", "aero_power_w", "energy_saved_j", "loop_hz",
+        "airspeed_mps",
     ]
     for column in numeric_columns:
         if column in data.columns:
             data[column] = pd.to_numeric(data[column], errors="coerce")
+    # Cd is computed against measured tunnel airspeed when a run recorded it,
+    # otherwise against the simulated trace. All binning uses this column.
+    if "airspeed_mps" in data.columns:
+        data["analysis_speed_mps"] = data["airspeed_mps"].fillna(
+            data["speed_mps"])
+    else:
+        data["analysis_speed_mps"] = data["speed_mps"]
     return data
 
 
@@ -96,7 +104,7 @@ def split_groups(data):
 
 
 def valid_speed(subset):
-    return subset[subset["speed_mps"] >= MIN_VALID_SPEED_MPS]
+    return subset[subset["analysis_speed_mps"] >= MIN_VALID_SPEED_MPS]
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +121,8 @@ def summary_table(groups):
         rows.append({
             "condition": PROBE_LABELS[key],
             "samples": len(subset),
-            "mean_speed_mps": subset["speed_mps"].mean(),
+            "runs": subset["source_file"].nunique(),
+            "mean_speed_mps": subset["analysis_speed_mps"].mean(),
             "mean_cd": subset["measured_cd"].mean(),
             "std_cd": subset["measured_cd"].std(ddof=1),
             "mean_fd_n": subset["drag_force_n"].mean(),
@@ -123,31 +132,70 @@ def summary_table(groups):
     return pd.DataFrame(rows)
 
 
-def run_ttest(groups, stream=sys.stdout):
-    """Two-sample Student's t-test: static 30 deg baseline vs dynamic HIL."""
+def cell_means(subset, column, bin_width=4.0, max_speed=36.0, min_samples=5):
+    """One mean per (run, speed bin) - the independent statistical unit."""
+    valid = valid_speed(subset)
+    valid = valid[valid["analysis_speed_mps"] <= max_speed]
+    valid = valid[["source_file", "analysis_speed_mps", column]].dropna()
+    if valid.empty:
+        return pd.DataFrame(columns=["source_file", "bin_center", column, "n"])
+    edges = np.arange(0.0, max_speed + bin_width, bin_width)
+    valid = valid.assign(bin=pd.cut(valid["analysis_speed_mps"], bins=edges))
+    cells = (valid.groupby(["source_file", "bin"], observed=False)[column]
+             .agg(mean="mean", n="count").reset_index())
+    cells = cells[cells["n"] >= min_samples]
+    cells["bin_center"] = cells["bin"].apply(
+        lambda interval: round(float(interval.mid), 3))
+    return cells.rename(columns={"mean": column})[
+        ["source_file", "bin_center", column, "n"]]
+
+
+def run_ttest(groups, bin_width=4.0, min_samples=5, stream=sys.stdout):
+    """Two-sample t-test on per-run, per-speed-bin means.
+
+    Aggregating first stops autocorrelated 10 Hz ticks from counting as
+    independent observations (pseudo-replication), which would drive every
+    p-value to ~0 regardless of the physics. Only speed bins covered by both
+    conditions are compared, so speed is not confounded with wing angle.
+    """
     results = []
     if "static_30" not in groups or "hil" not in groups:
         stream.write("\n[skip] t-test needs both static_30 and hil runs.\n")
         return results
 
-    baseline = valid_speed(groups["static_30"])
-    active = valid_speed(groups["hil"])
-    if baseline.empty or active.empty:
-        stream.write("\n[skip] t-test needs samples above 0.5 m/s.\n")
-        return results
+    stream.write("\nStatistical unit: mean per run per %.0f m/s speed bin "
+                 "(>= %d samples per cell), shared bins only.\n"
+                 % (bin_width, min_samples))
+    runs_static = groups["static_30"]["source_file"].nunique()
+    runs_hil = groups["hil"]["source_file"].nunique()
+    if runs_static < 3 or runs_hil < 3:
+        stream.write("  [note] %d vs %d runs - p-values are preliminary; "
+                     "follow the repeat protocol in README.md.\n"
+                     % (runs_static, runs_hil))
 
     for label, column in (("Cd", "measured_cd"), ("Fd", "drag_force_n")):
-        a = baseline[column].dropna().values
-        b = active[column].dropna().values
-        if len(a) < 2 or len(b) < 2:
+        baseline = cell_means(groups["static_30"], column, bin_width,
+                              min_samples=min_samples)
+        active = cell_means(groups["hil"], column, bin_width,
+                            min_samples=min_samples)
+        shared = sorted(set(baseline["bin_center"]) &
+                        set(active["bin_center"]))
+        baseline = baseline[baseline["bin_center"].isin(shared)]
+        active = active[active["bin_center"].isin(shared)]
+        if len(baseline) < 2 or len(active) < 2:
+            stream.write("  [skip] %s: not enough shared (run, bin) cells "
+                         "(%d vs %d over %d bins). Add repeats, widen bins "
+                         "with --bin-width, or match speed ranges.\n"
+                         % (label, len(baseline), len(active), len(shared)))
             continue
-        t_stat, p_value = stats.ttest_ind(a, b)
+        t_stat, p_value = stats.ttest_ind(baseline[column], active[column])
         results.append({"metric": label, "t": t_stat, "p": p_value,
-                        "n_static": len(a), "n_hil": len(b)})
+                        "cells_static": len(baseline),
+                        "cells_hil": len(active), "bins": len(shared)})
         stream.write(
-            "\nTwo-sample Student's t-test  (%s, static 30 deg vs dynamic HIL)\n"
-            "  n = %d vs %d   t = %.4f   p = %.3e   -> %s\n" % (
-                label, len(a), len(b), t_stat, p_value,
+            "  %-3s cells = %d vs %d over %d shared bins   t = %7.3f   "
+            "p = %.4f   -> %s\n" % (
+                label, len(baseline), len(active), len(shared), t_stat, p_value,
                 "significant (p < 0.05)" if p_value < 0.05
                 else "not significant (p >= 0.05)"))
     return results
@@ -157,10 +205,10 @@ def binned_cd(subset, bin_width=4.0, max_speed=36.0, min_count=3):
     """Mean/std Cd per speed bin; bins with too few samples are dropped."""
     edges = np.arange(0.0, max_speed + bin_width, bin_width)
     valid = valid_speed(subset).copy()
-    valid = valid[valid["speed_mps"] <= max_speed]
+    valid = valid[valid["analysis_speed_mps"] <= max_speed]
     if valid.empty:
         return np.array([]), np.array([]), np.array([])
-    valid["bin"] = pd.cut(valid["speed_mps"], bins=edges)
+    valid["bin"] = pd.cut(valid["analysis_speed_mps"], bins=edges)
     grouped = valid.groupby("bin", observed=False)["measured_cd"]
     counts = grouped.count()
     means = grouped.mean()
@@ -213,6 +261,12 @@ def plot_hil_timeline(groups, out_dir):
     fig, axis = plt.subplots(figsize=(10.0, 5.6))
     axis.plot(longest["timestamp_s"], longest["speed_mps"],
               color="#1f77b4", linewidth=1.8, label="Speed")
+    if ("airspeed_mps" in longest.columns and
+            longest["airspeed_mps"].notna().any() and
+            (longest["airspeed_mps"] - longest["speed_mps"]).abs().max() > 0.5):
+        axis.plot(longest["timestamp_s"], longest["airspeed_mps"],
+                  color="#17becf", linewidth=1.2, linestyle=":",
+                  label="Tunnel airspeed")
     axis.set_xlabel("Time (s)")
     axis.set_ylabel("Speed (m/s)", color="#1f77b4")
     axis.tick_params(axis="y", labelcolor="#1f77b4")
@@ -302,6 +356,12 @@ def build_parser():
                         help="Dynamic HIL CSV(s) (hil_city / hil_highway / "
                              "hil_combined). Repeat the flag or pass several "
                              "files at once.")
+    parser.add_argument("--bin-width", type=float, default=4.0,
+                        help="Speed-bin width in m/s for the t-test cells "
+                             "(default 4).")
+    parser.add_argument("--min-bin-samples", type=int, default=5,
+                        help="Minimum ticks for a (run, bin) cell to count "
+                             "(default 5).")
     parser.add_argument("--out-dir", default=os.path.join(SCRIPT_DIR, "plots"))
     parser.add_argument("--dpi", type=int, default=300)
     return parser
@@ -325,6 +385,11 @@ def main(argv=None):
     print("=" * 78)
     print(" HIL ANALYSIS - %d file(s), %d rows" %
           (len(static_paths) + len(hil_paths), len(data)))
+    sources = (data["airspeed_source"].dropna().unique()
+               if "airspeed_source" in data.columns else [])
+    measured = any(str(source) != "sim" for source in sources)
+    print(" Speed basis: %s" % ("measured tunnel airspeed" if measured
+                                 else "simulated vehicle speed"))
     print("=" * 78)
 
     table = summary_table(groups)
@@ -339,7 +404,8 @@ def main(argv=None):
         print("No usable rows found (all speeds below %.1f m/s)."
               % MIN_VALID_SPEED_MPS)
 
-    run_ttest(groups)
+    run_ttest(groups, bin_width=args.bin_width,
+              min_samples=args.min_bin_samples)
 
     if not os.path.isdir(args.out_dir):
         os.makedirs(args.out_dir)

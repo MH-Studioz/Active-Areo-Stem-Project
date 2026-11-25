@@ -8,3 +8,5 @@ matplotlib==3.3.4
 rich==10.16.2
 smbus2==0.3.0
 Jetson.GPIO==2.1.1
+# Optional: only for --airspeed serial:<port> (pitot over USB serial)
+# pyserial==3.5

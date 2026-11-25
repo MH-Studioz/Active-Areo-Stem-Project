@@ -21,6 +21,8 @@ Safety invariants (see AGENTS.md):
 
 from __future__ import print_function
 
+import bisect
+import csv
 import json
 import math
 import os
@@ -380,6 +382,171 @@ class LoadCell(object):
 # ---------------------------------------------------------------------------
 # Facade used by the controller
 # ---------------------------------------------------------------------------
+class AirspeedSource(object):
+    """Optional tunnel-airspeed reference used for the Cd calculation.
+
+    spec:
+      sim                    simulated vehicle speed (default, no sensor)
+      const:22.5             fixed airspeed in m/s (steady fan setting)
+      csv:path.csv           replay timestamp_s + speed_mps/airspeed_mps
+      serial:COM3@115200     one ASCII float per line from a pitot MCU
+
+    The controller keeps using the simulated speed for the drive-cycle control
+    law; only the aerodynamic math switches to measured airspeed.
+    """
+
+    def __init__(self, spec="sim", simulated_provider=None):
+        self.kind = "sim"
+        self._sim = simulated_provider or (lambda: 0.0)
+        self._const = 0.0
+        self._times = None
+        self._values = None
+        self._serial = None
+        self._buffer = ""
+        self._last = 0.0
+        self._port = ""
+        self._label = "sim"
+
+        spec = (spec or "sim").strip()
+        kind, _, arg = spec.partition(":")
+        kind = kind.strip().lower()
+
+        if kind == "sim":
+            self.kind = "sim"
+        elif kind == "const":
+            self._const = max(0.0, float(arg))
+            self.kind = "const"
+            self._label = "const:%.2f" % self._const
+        elif kind == "csv":
+            self._load_csv(arg.strip())
+            self.kind = "csv"
+            self._label = "csv:%s" % os.path.basename(arg.strip())
+        elif kind == "serial":
+            port, _, baud = arg.partition("@")
+            try:
+                import serial  # pyserial, optional
+            except ImportError:
+                raise RuntimeError(
+                    "pyserial is required for --airspeed serial:... "
+                    "(pip install pyserial==3.5)")
+            self._serial = serial.Serial(port.strip(), int(baud or 115200),
+                                         timeout=0)
+            try:
+                self._serial.reset_input_buffer()
+            except Exception:
+                pass
+            self.kind = "serial"
+            self._port = port.strip()
+            self._label = "serial:%s" % self._port
+        else:
+            raise ValueError(
+                "unknown --airspeed source '%s' (use sim, const:<m/s>, "
+                "csv:<file>, serial:<port>[@baud])" % spec)
+
+    # -- loading ----------------------------------------------------------
+    def _load_csv(self, path):
+        if not path:
+            raise ValueError("--airspeed csv: needs a file path")
+        if not os.path.isabs(path):
+            path = os.path.join(SCRIPT_DIR, path)
+        times, values = [], []
+        with open(path, "r") as handle:
+            reader = csv.DictReader(handle)
+            fields = reader.fieldnames or []
+            if len(fields) < 2:
+                raise ValueError("%s needs at least two columns" % path)
+            t_col = "timestamp_s" if "timestamp_s" in fields else fields[0]
+            if "airspeed_mps" in fields:
+                v_col = "airspeed_mps"
+            elif "speed_mps" in fields:
+                v_col = "speed_mps"
+            else:
+                v_col = fields[1]
+            for row in reader:
+                try:
+                    times.append(float(row[t_col]))
+                    values.append(float(row[v_col]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        if not times:
+            raise ValueError("no numeric airspeed rows in %s" % path)
+        order = sorted(range(len(times)), key=times.__getitem__)
+        self._times = [times[i] for i in order]
+        self._values = [values[i] for i in order]
+
+    # -- sampling ----------------------------------------------------------
+    def speed(self, elapsed_s=0.0):
+        """Current airspeed in m/s (0.0 until the first valid sample)."""
+        if self.kind == "sim":
+            value = float(self._sim())
+        elif self.kind == "const":
+            value = self._const
+        elif self.kind == "csv":
+            value = self._interpolate(elapsed_s)
+        else:
+            value = self._read_serial()
+        if value is None or value != value:          # None or NaN
+            value = self._last
+        value = max(0.0, float(value))
+        self._last = value
+        return value
+
+    def _interpolate(self, t):
+        index = bisect.bisect_left(self._times, t)
+        if index <= 0:
+            return self._values[0]
+        if index >= len(self._times):
+            return self._values[-1]
+        t0, t1 = self._times[index - 1], self._times[index]
+        v0, v1 = self._values[index - 1], self._values[index]
+        if t1 == t0:
+            return v1
+        return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+    def _read_serial(self):
+        """Non-blocking read; keeps the newest complete line, never stalls."""
+        waiting = getattr(self._serial, "in_waiting", 0)
+        if not waiting:
+            return self._last
+        chunk = self._serial.read(waiting)
+        try:
+            self._buffer += chunk.decode("ascii", "ignore")
+        except Exception:
+            return self._last
+        if "\n" not in self._buffer:
+            return self._last
+        complete, _, rest = self._buffer.rpartition("\n")
+        self._buffer = rest
+        for line in reversed(complete.splitlines()):
+            try:
+                return float(line.strip())
+            except ValueError:
+                continue
+        return self._last
+
+    # -- reporting ---------------------------------------------------------
+    @property
+    def label(self):
+        return self._label
+
+    def describe(self):
+        if self.kind == "sim":
+            return "simulated vehicle speed"
+        if self.kind == "const":
+            return "fixed %.2f m/s" % self._const
+        if self.kind == "csv":
+            return "CSV replay, %d samples" % len(self._times)
+        return "serial %s" % self._port
+
+    def close(self):
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+
+
 class HardwareInterface(object):
     """One object that owns the servo, the load cell and the mock/real switch."""
 

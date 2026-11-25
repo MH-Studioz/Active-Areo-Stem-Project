@@ -30,7 +30,7 @@ analyze_results.py ──> plots/*.png (300 DPI) + t-tests
 | File | Responsibility |
 | --- | --- |
 | `config.json` | Single source of truth: pinout, PWM bounds, calibration, aero constants |
-| `hardware_interface.py` | PCA9685 + HX711 drivers, median filter, slew limiter, `--mock` backend |
+| `hardware_interface.py` | PCA9685 + HX711 drivers, median filter, slew limiter, `AirspeedSource` (sim/const/csv/serial), `--mock` backend |
 | `telemetry_sim.py` | Longitudinal dynamics, drive cycles, `AeroReference` |
 | `hil_controller.py` | 10 Hz control loop, 5 modes, rich/plain dashboard, CSV logger |
 | `calibrate_hx711.py` | Interactive tare + known-weight calibration |
@@ -88,7 +88,12 @@ analyze_results.py ──> plots/*.png (300 DPI) + t-tests
 10. **`--mock` must stay first-class.** Any change to the real drivers must have
     an equivalent mock path so CI and laptops without a Jetson still run.
     Mock force is derived from *actual* (slew-limited) wing angle and current
-    simulated airspeed with ±1.5 % Gaussian noise.
+    airspeed with ±1.5 % Gaussian noise.
+11. **Airspeed is the speed that matters for Cd.** With `--airspeed` other than
+    `sim`, every aerodynamic quantity (Cd, baseline, power, energy) uses the
+    measured tunnel airspeed, while the control law keeps following the
+    simulated drive cycle. A source that stops producing samples holds its last
+    value; never silently substitute the simulated trace mid-run.
 
 ## 4. Aerodynamic and vehicle constants (`config.json`)
 
@@ -108,6 +113,10 @@ analyze_results.py ──> plots/*.png (300 DPI) + t-tests
 | `baseline_cd_30_high` | 0.358 | Static 30° Cd at 30 m/s |
 
 Reference laws (in `telemetry_sim.AeroReference`):
+
+`v` below is the tunnel airspeed: the measured value when `--airspeed` is
+configured, otherwise the simulated trace. The control law always uses the
+simulated vehicle speed.
 
 ```
 F_d = (filtered_grams / 1000) * 9.81                     [N]
@@ -140,8 +149,13 @@ Path: `data/run_<mode>_<YYYYMMDD_HHMMSS>.csv`, one row per tick, exact header:
 ```
 timestamp_s,mode,drive_state,speed_mps,speed_mph,accel_mps2,target_angle_deg,
 actual_angle_deg,raw_grams,filtered_grams,drag_force_n,measured_cd,
-baseline_cd_30,drag_reduction_pct,aero_power_w,energy_saved_j,loop_hz
+baseline_cd_30,drag_reduction_pct,aero_power_w,energy_saved_j,loop_hz,
+airspeed_mps,airspeed_source
 ```
+
+`speed_mps` is the simulated vehicle speed (drive cycle); `airspeed_mps` is the
+value used for Cd (`airspeed_source` says `sim`, `const:…`, `csv:…` or
+`serial:…`).
 
 `analyze_results.py` depends on these names. Add columns at the end; never rename
 or reorder existing ones.
@@ -151,6 +165,8 @@ or reorder existing ones.
 ```bash
 python3 hil_controller.py --mode hil_city --mock          # no hardware
 python3 hil_controller.py --mode static_30               # real rig
+python3 hil_controller.py --mode static_30 --airspeed const:22.5
+python3 hil_controller.py --mode hil_city --airspeed serial:/dev/ttyUSB0@115200
 python3 hil_controller.py --mode hil_combined --mock --duration 5
 python3 telemetry_sim.py --mode hil_highway --duration 10
 python3 calibrate_hx711.py --mock --yes
